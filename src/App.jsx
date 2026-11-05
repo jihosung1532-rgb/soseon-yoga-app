@@ -1797,17 +1797,23 @@ function rhythmStatus(p, closedDays = [], cancelledDates = null, fixedSlots = nu
   const challengeStartYMD = firstAttendDate || p.startDate;
   const challengeStartMs = fromYMD(challengeStartYMD).getTime();
   
-  // 도전 종료일 = 기준일 + (weeks * 7 - 1)일
-  // 단, 그 기간 안에 면제일(공휴일/휴강일/홀딩)이 끼면 그만큼 연장
-  let challengeEndYMD = toYMD(addDays(fromYMD(challengeStartYMD), weeks * 7 - 1));
-  // 면제일 만큼 연장 - 화/목인 면제일만 카운트 (다른 요일은 도전과 무관)
-  const initialSlotsAll = tueThuDatesBetween(challengeStartYMD, challengeEndYMD);
-  const exemptCount = initialSlotsAll.filter(d => isExemptDay(d, p, closedDays, fixedSlots)).length;
-  if (exemptCount > 0) {
-    // 한 주에 화/목 2슬롯 = 7일이 한 주. 면제 슬롯 1개당 한 주 연장이 아닌, 
-    // 정확히 슬롯 1개만큼 연장 = 다음 화/목까지 (3.5일 평균)
-    // 단순화: 면제 슬롯 1개당 7일(한 주) 연장하면 안전하게 슬롯 한 개 더 확보
-    challengeEndYMD = toYMD(addDays(fromYMD(challengeEndYMD), exemptCount * 7));
+  // 도전 종료일 = 첫 출석일부터 "와야 하는 화·목"을 정규 회수(8/16/24)만큼 센 마지막 날
+  //   공휴일·휴강·홀딩으로 면제된 날은 세지 않으므로 그만큼만 정확히 뒤로 밀림
+  //   (예전: 면제 1회당 7일씩 연장 → 홀딩 2주면 5주가 늘어나서, 회수를 다 채운 뒤의 결석까지 판정에 들어가던 버그)
+  let challengeEndYMD = null;
+  {
+    let cnt = 0;
+    let cur = fromYMD(challengeStartYMD);
+    for (let guard = 0; guard < 800; guard++) {
+      const w = cur.getDay();
+      const y = toYMD(cur);
+      if ((w === 2 || w === 4) && !isExemptDay(y, p, closedDays, fixedSlots)) {
+        cnt++;
+        if (cnt >= baseSessions) { challengeEndYMD = y; break; }
+      }
+      cur = addDays(cur, 1);
+    }
+    if (!challengeEndYMD) challengeEndYMD = toYMD(addDays(fromYMD(challengeStartYMD), weeks * 7 - 1));
   }
   const challengeEndMs = fromYMD(challengeEndYMD).getTime();
   
@@ -1880,6 +1886,7 @@ function rhythmStatus(p, closedDays = [], cancelledDates = null, fixedSlots = nu
       let st;
       // ⭐ 실제 출석 기록이 있으면 그게 최우선 — 홀딩/휴무일 설정과 상관없이 실제로 온 건 온 거임
       if (attendedSet.has(d) && !cancelledSet.has(d)) st = 'attended';
+      else if (p.holdStart && p.holdEnd && d >= p.holdStart && d <= p.holdEnd) st = 'hold';
       else if (isExemptDay(d, p, closedDays, fixedSlots)) st = 'exempt';
       else if (cancelledSet.has(d)) st = makeupCoveredSet.has(d) ? 'missed_covered' : 'missed';   // 취소 먼저 (당일취소 차감도 결석)
       else if (d <= yesterdayStr) st = makeupCoveredSet.has(d) ? 'missed_covered' : 'missed';
@@ -2351,7 +2358,7 @@ function Header({ tab, setTab, onOpenSettings, onRefresh, refreshing }) {
             cursor: 'pointer',
           }}>
             소선요가
-            <span style={{ fontFamily: 'system-ui, sans-serif', fontSize: 10, fontWeight: 500, color: '#9A9A8E', marginLeft: 6, letterSpacing: 0 }}>v146</span>
+            <span style={{ fontFamily: 'system-ui, sans-serif', fontSize: 10, fontWeight: 500, color: '#9A9A8E', marginLeft: 6, letterSpacing: 0 }}>v147</span>
           </div>
         </div>
         <div className="flex items-center gap-1">
@@ -14830,12 +14837,12 @@ function RhythmCalendarModal({ rhythm, passType, onClose }) {
   const weekKeys = Object.keys(weekMap).sort();
   const mmdd = (ymd) => { const [, m, d] = ymd.split('-'); return `${Number(m)}/${Number(d)}`; };
   const GREEN = '#4A7A5C', RED = theme.accent2, FUTURE = '#E2E0D4', EXTRA = '#A8C8B4', AMBER = theme.warn || '#B8863E';
-  const COL = { attended: GREEN, missed: RED, missed_covered: AMBER, future: FUTURE, exempt: theme.bg, extra: EXTRA, makeup: GREEN };
+  const COL = { attended: GREEN, missed: RED, missed_covered: AMBER, future: FUTURE, exempt: theme.bg, hold: '#EEF1F6', extra: EXTRA, makeup: GREEN };
 
   const Cell = ({ slot }) => {
     if (!slot) return <div style={{ flex: 1 }} />;
     const { status, date } = slot;
-    const isExempt = status === 'exempt';
+    const isExempt = status === 'exempt' || status === 'hold';
     return (
       <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4 }}>
         <div style={{
@@ -14857,7 +14864,8 @@ function RhythmCalendarModal({ rhythm, passType, onClose }) {
           {status === 'missed_covered' && (
             <span style={{ fontSize: 9, fontWeight: 700, color: '#FFF', textAlign: 'center', lineHeight: 1.1 }}>메꿈<br/>완료</span>
           )}
-          {isExempt && <span style={{ fontSize: 9, color: theme.inkMute }}>휴원</span>}
+          {status === 'exempt' && <span style={{ fontSize: 9, color: theme.inkMute }}>휴원</span>}
+          {status === 'hold' && <span style={{ fontSize: 9, fontWeight: 700, color: '#5B6B85' }}>홀딩</span>}
         </div>
         <span style={{ fontSize: 10, color: theme.inkMute }}>{mmdd(date)}</span>
       </div>
@@ -14874,9 +14882,9 @@ function RhythmCalendarModal({ rhythm, passType, onClose }) {
     <Modal open={true} onClose={onClose} title="리듬 수련 출석 현황">
       <div className="space-y-3">
         {passType && <div className="text-[12px]" style={{ color: theme.inkMute }}>{passType}</div>}
-        <div className="rounded-xl p-3" style={{ backgroundColor: rhythm.achieved ? '#DCEAD9' : (rhythm.expired ? theme.cardAlt2 : theme.goldBg || '#F5EBC8') }}>
+        <div className="rounded-xl p-3" style={{ backgroundColor: rhythm.achieved ? '#DCEAD9' : ((rhythm.expired || rhythm.completed) ? theme.cardAlt2 : theme.goldBg || '#F5EBC8') }}>
           <div className="text-[13px] font-bold" style={{ color: theme.ink }}>
-            {rhythm.achieved ? '🏆 리듬 수련 완주' : rhythm.expired ? '리듬 수련 대상 제외' : '🌿 리듬 수련 도전 중'}
+            {rhythm.achieved ? '🏆 리듬 수련 완주' : rhythm.expired ? '리듬 수련 대상 제외' : rhythm.completed ? '리듬 수련 미달' : '🌿 리듬 수련 도전 중'}
           </div>
           <div className="text-[11px] mt-1" style={{ color: theme.inkSoft }}>
             {rhythm.message} {rhythm.bonus ? `· 보상 +${rhythm.bonus}회` : ''}
@@ -14888,6 +14896,7 @@ function RhythmCalendarModal({ rhythm, passType, onClose }) {
           {hasMakeup && <Legend color={AMBER} label="메꿈 완료(월요일 등)" />}
           <Legend color={FUTURE} label="예정" />
           <Legend color={EXTRA} label="도전 이후" />
+          {(rhythm.slots || []).some(x => x.status === 'hold') && <Legend color="#EEF1F6" label="홀딩" border />}
           <Legend color={theme.bg} label="휴원" border />
         </div>
         <div>
