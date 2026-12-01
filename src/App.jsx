@@ -2358,7 +2358,7 @@ function Header({ tab, setTab, onOpenSettings, onRefresh, refreshing }) {
             cursor: 'pointer',
           }}>
             소선요가
-            <span style={{ fontFamily: 'system-ui, sans-serif', fontSize: 10, fontWeight: 500, color: '#9A9A8E', marginLeft: 6, letterSpacing: 0 }}>v147</span>
+            <span style={{ fontFamily: 'system-ui, sans-serif', fontSize: 10, fontWeight: 500, color: '#9A9A8E', marginLeft: 6, letterSpacing: 0 }}>v148</span>
           </div>
         </div>
         <div className="flex items-center gap-1">
@@ -11085,11 +11085,18 @@ function TrialBulkImport({ onClose, onSave, toast }) {
 }
 
 function TrialEditor({ trial, onClose, onSave, groupSlots = [] }) {
+  // ⚠️ 시간 목록은 현재 소그룹 시간(groupSlots) 기준
+  //   예전엔 새 체험자 기본값이 '11:00'으로 고정 → 목록에 11:00이 없으면 화면엔 첫 시간(10:00)이 보이는데
+  //   실제 저장값은 11:00으로 남는 버그. 같은 시간을 다시 골라도 변경으로 안 잡혀서 수정이 안 됐음
+  const slotList = groupSlots.length > 0 ? groupSlots : ['10:00', '19:20', '20:50'];
   const [data, setData] = useState(trial || {
     name: '', phone: '', experience: '', painPoints: '',
-    date: toYMD(new Date()), time: '11:00', status: '예약확정',
+    date: toYMD(new Date()), time: slotList[0], status: '예약확정',
     sendSMS: true,
   });
+  // 저장된 시간이 목록에 없으면(예전 시간대 등) 그대로 보이게 옵션에 추가 — 화면과 저장값이 항상 같도록
+  const timeOptions = (data.time && !slotList.includes(data.time) ? [data.time, ...slotList] : slotList)
+    .map(t => ({ value: t, label: slotList.includes(t) ? t : `${t} (현재 시간대 아님)` }));
   return (
     <Modal open={true} onClose={onClose} title={trial ? '체험자 수정' : '체험자 추가'}>
       <div className="space-y-3">
@@ -11105,7 +11112,7 @@ function TrialEditor({ trial, onClose, onSave, groupSlots = [] }) {
           </Field>
           <Field label="시간">
             <Select value={data.time} onChange={(e) => setData({ ...data, time: e.target.value })}
-              options={(groupSlots.length > 0 ? groupSlots : ['11:00', '19:20', '20:50']).map(t => ({ value: t, label: t }))} />
+              options={timeOptions} />
           </Field>
         </div>
         <Field label="요가·운동 경험">
