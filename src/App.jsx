@@ -74,6 +74,27 @@ const SUPABASE_ANON_KEY = import.meta.env?.VITE_SUPABASE_ANON_KEY || 'eyJhbGciOi
 // 인증 상태
 const sbAuth = { token: null, user: null };
 
+// 🔐 로그인 만료(401) 시 refresh_token으로 갱신 후 한 번 더 시도하는 fetch
+//   (예전엔 앱을 오래 켜두면 토큰이 만료돼서 저장이 조용히 실패 — 화면에만 바뀌고 서버엔 안 들어갔음)
+let sbRefreshing = null;
+async function sbEnsureFreshToken() {
+  const refresh = localStorage.getItem('sb_refresh');
+  if (!refresh) return false;
+  if (!sbRefreshing) {
+    sbRefreshing = sbRefreshToken(refresh).catch(() => false).finally(() => { setTimeout(() => { sbRefreshing = null; }, 0); });
+  }
+  return await sbRefreshing;
+}
+async function sbFetch(url, opts = {}) {
+  const build = () => ({ ...opts, headers: { ...sb.headers(), ...(opts.extraHeaders || {}) } });
+  let res = await fetch(url, build());
+  if (res.status === 401 || res.status === 403) {
+    const ok = await sbEnsureFreshToken();
+    if (ok) res = await fetch(url, build());
+  }
+  return res;
+}
+
 // Supabase REST API 헬퍼
 const sb = {
   headers: () => ({
@@ -90,9 +111,8 @@ const sb = {
     // ⭐ settings 테이블만 컬럼명이 다름 (key/value), 나머지는 id/data
     const idCol = table === 'settings' ? 'key' : 'id';
     const dataCol = table === 'settings' ? 'value' : 'data';
-    const res = await fetch(
-      `${SUPABASE_URL}/rest/v1/${table}?${idCol}=eq.${encodeURIComponent(id)}&select=${dataCol}`,
-      { headers: sb.headers() }
+    const res = await sbFetch(
+      `${SUPABASE_URL}/rest/v1/${table}?${idCol}=eq.${encodeURIComponent(id)}&select=${dataCol}`
     );
     if (!res.ok) return null;
     const rows = await res.json();
@@ -102,19 +122,22 @@ const sb = {
   async upsert(table, id, data) {
     const idCol = table === 'settings' ? 'key' : 'id';
     const dataCol = table === 'settings' ? 'value' : 'data';
-    await fetch(`${SUPABASE_URL}/rest/v1/${table}`, {
+    const res = await sbFetch(`${SUPABASE_URL}/rest/v1/${table}`, {
       method: 'POST',
-      headers: { ...sb.headers(), 'Prefer': 'resolution=merge-duplicates' },
+      extraHeaders: { 'Prefer': 'resolution=merge-duplicates' },
       body: JSON.stringify({ [idCol]: id, [dataCol]: data, updated_at: new Date().toISOString() }),
     });
+    if (!res.ok) {
+      const t = await res.text().catch(() => '');
+      throw new Error(`저장 실패 ${res.status} ${t.slice(0, 120)}`);
+    }
   },
 
   async getAll(table) {
     const idCol = table === 'settings' ? 'key' : 'id';
     const dataCol = table === 'settings' ? 'value' : 'data';
-    const res = await fetch(
-      `${SUPABASE_URL}/rest/v1/${table}?select=${idCol},${dataCol}`,
-      { headers: sb.headers() }
+    const res = await sbFetch(
+      `${SUPABASE_URL}/rest/v1/${table}?select=${idCol},${dataCol}`
     );
     if (!res.ok) return null;
     const rows = await res.json();
@@ -127,9 +150,8 @@ const sb = {
   // pending: 추가 예약 요청 / pending_cancel: 취소 요청 / pending_cancel_late: 5시간 이내 취소 요청(차감 예정)
   async getPendingBookings() {
     try {
-      const res = await fetch(
-        `${SUPABASE_URL}/rest/v1/bookings?status=in.(pending,pending_cancel,pending_cancel_late)&order=created_at.asc`,
-        { headers: sb.headers() }
+      const res = await sbFetch(
+        `${SUPABASE_URL}/rest/v1/bookings?status=in.(pending,pending_cancel,pending_cancel_late)&order=created_at.asc`
       );
       if (!res.ok) return [];
       return res.json();
@@ -138,9 +160,8 @@ const sb = {
   
   async getAllBookings() {
     try {
-      const res = await fetch(
-        `${SUPABASE_URL}/rest/v1/bookings?order=created_at.desc&limit=100`,
-        { headers: sb.headers() }
+      const res = await sbFetch(
+        `${SUPABASE_URL}/rest/v1/bookings?order=created_at.desc&limit=100`
       );
       if (!res.ok) return [];
       return res.json();
@@ -149,32 +170,29 @@ const sb = {
 
   async updateBooking(id, updates) {
     try {
-      await fetch(
+      const res = await sbFetch(
         `${SUPABASE_URL}/rest/v1/bookings?id=eq.${encodeURIComponent(id)}`,
         {
           method: 'PATCH',
-          headers: { ...sb.headers(), 'Prefer': 'return=representation' },
+          extraHeaders: { 'Prefer': 'return=representation' },
           body: JSON.stringify(updates),
         }
       );
+      if (!res.ok) console.error('updateBooking failed', res.status);
     } catch (e) { console.error('updateBooking', e); }
   },
 
   // 회원 비밀번호 초기화 (강사가 호출 - authenticated 필요)
   async resetMemberPassword(memberId) {
     try {
-      const res = await fetch(
+      const res = await sbFetch(
         `${SUPABASE_URL}/rest/v1/rpc/reset_member_password`,
-        {
-          method: 'POST',
-          headers: { ...sb.headers() },
-          body: JSON.stringify({ p_member_id: memberId }),
-        }
+        { method: 'POST', body: JSON.stringify({ p_member_id: memberId }) }
       );
       if (!res.ok) {
         const errText = await res.text();
         console.error('resetMemberPassword error', res.status, errText);
-        return { ok: false, error: '권한 또는 네트워크 오류' };
+        return { ok: false, error: res.status === 401 ? '로그인이 만료됐어요. 다시 로그인해 주세요' : '네트워크 오류' };
       }
       return await res.json();
     } catch (e) {
@@ -413,10 +431,33 @@ async function saveKey(k, value) {
   if (sbAuth.token) {
     try {
       await sb.upsert(k.table, k.id, value);
+      sbPendingSaves.delete(k.lkey);
+      if (sbPendingSaves.size === 0) window.dispatchEvent(new CustomEvent('sosun-save-ok'));
     } catch (e) {
       console.error('save error', k.id, e);
+      sbPendingSaves.add(k.lkey);
+      window.dispatchEvent(new CustomEvent('sosun-save-failed', { detail: { key: k.id } }));
     }
   }
+}
+
+// 저장 실패한 키 → "다시 저장" 때 localStorage 최신값으로 재전송
+const sbPendingSaves = new Set();
+async function retryPendingSaves() {
+  await sbEnsureFreshToken();
+  const keys = Object.values(K).filter(k => sbPendingSaves.has(k.lkey));
+  for (const k of keys) {
+    try {
+      const raw = localStorage.getItem(k.lkey);
+      if (raw === null) { sbPendingSaves.delete(k.lkey); continue; }
+      await sb.upsert(k.table, k.id, JSON.parse(raw));
+      sbPendingSaves.delete(k.lkey);
+    } catch (e) {
+      console.error('retry save error', k.id, e);
+    }
+  }
+  window.dispatchEvent(new CustomEvent(sbPendingSaves.size === 0 ? 'sosun-save-ok' : 'sosun-save-failed'));
+  return sbPendingSaves.size === 0;
 }
 
 
@@ -1687,6 +1728,23 @@ function isPartCharged(p, sessionDateTime = null) {
   return true;
 }
 
+// 📊 매출·통계에 넣을 참가자 = "수업이 시작된" 세션에서 "회차가 차감된" 사람
+//   - 오늘 아직 시작 안 한 수업은 제외 (예약만 된 상태)
+//   - 노쇼·당일취소(차감)는 포함 — 회차가 빠졌으니 매출
+//   - 체험자는 실제 참석한 경우만
+function statsChargedParts(s) {
+  if (!s?.date) return [];
+  const now = new Date();
+  const todayStr = toYMD(now);
+  const nowHHMM = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+  if (s.date > todayStr) return [];
+  if (s.date === todayStr && (s.time || '00:00') > nowHHMM) return [];
+  return (s.participants || []).filter(p => {
+    if (p.isTrial) return !p.cancelled && !['reserved', 'cancelled_advance', 'cancelled_sameday', 'cancelled_by_teacher', 'no_show'].includes(p.status);
+    return isPartCharged(p, { date: s.date, time: s.time });
+  });
+}
+
 function passStatus(p) {
   if (!p) return null;
   const today = toYMD(new Date());
@@ -2358,7 +2416,7 @@ function Header({ tab, setTab, onOpenSettings, onRefresh, refreshing }) {
             cursor: 'pointer',
           }}>
             소선요가
-            <span style={{ fontFamily: 'system-ui, sans-serif', fontSize: 10, fontWeight: 500, color: '#9A9A8E', marginLeft: 6, letterSpacing: 0 }}>v148</span>
+            <span style={{ fontFamily: 'system-ui, sans-serif', fontSize: 10, fontWeight: 500, color: '#9A9A8E', marginLeft: 6, letterSpacing: 0 }}>v150</span>
           </div>
         </div>
         <div className="flex items-center gap-1">
@@ -12049,10 +12107,8 @@ function StatsView({ members, trials, sessions, closedDays = [], feeRates, setMe
       if (!s?.date?.startsWith(targetYM)) return;
       if (s.date > todayStr) return;
       
-      const hasAttended = s.participants?.some(p => 
-        !p.cancelled && p.status !== 'reserved' && p.status !== 'cancelled_advance' && p.status !== 'cancelled_sameday' && p.status !== 'cancelled_by_teacher' && p.status !== 'no_show'
-      );
-      if (!hasAttended) return;
+      const charged = statsChargedParts(s);
+      if (charged.length === 0) return;
       total++;
       const hasPrivate = s.participants?.some(p => p.classType === '개인');
       if (hasPrivate) privateClass++;
@@ -12065,8 +12121,7 @@ function StatsView({ members, trials, sessions, closedDays = [], feeRates, setMe
       else byTimeMap[time].group++;
       
       // 그 수업의 수익: 회원 회당 단가 + (체험자 미전환&입금완료만 1만원)
-      (s.participants || []).forEach(p => {
-        if (p.cancelled || p.status === 'reserved' || p.status === 'cancelled_advance' || p.status === 'cancelled_sameday' || p.status === 'cancelled_by_teacher') return;
+      charged.forEach(p => {
         if (p.isTrial) {
           const trial = trialByName[p.memberName];
           if (trial?.status === '회원전환') return; // 무료 체험
@@ -12328,15 +12383,10 @@ function StatsView({ members, trials, sessions, closedDays = [], feeRates, setMe
     const slots = {};
     Object.values(sessions).forEach(s => {
       if (!s?.date?.startsWith(targetYM) || s.date > todayStr) return;
-      const hasAttended = s.participants?.some(p => 
-        !p.cancelled && p.status !== 'reserved' && p.status !== 'cancelled_advance' && p.status !== 'cancelled_sameday' && p.status !== 'cancelled_by_teacher' && p.status !== 'no_show'
-      );
-      if (!hasAttended) return;
+      const attendees = statsChargedParts(s);
+      if (attendees.length === 0) return;
       if (!slots[s.time]) slots[s.time] = { time: s.time, count: 0, totalPpl: 0, totalRevenue: 0 };
       slots[s.time].count++;
-      const attendees = s.participants?.filter(p => 
-        !p.cancelled && p.status !== 'reserved' && p.status !== 'cancelled_advance' && p.status !== 'cancelled_sameday' && p.status !== 'cancelled_by_teacher' && p.status !== 'no_show'
-      ) || [];
       slots[s.time].totalPpl += attendees.length;
       // 수업당 수익:
       // - 회원: 회당 단가
@@ -12388,9 +12438,7 @@ function StatsView({ members, trials, sessions, closedDays = [], feeRates, setMe
     Object.values(sessions).forEach(s => {
       if (!s?.date?.startsWith(targetYM) || s.date > todayStr) return;
       if (s.time && closedSlotSet.has(`${s.date}_${s.time}`)) return;
-      const attendees = (s.participants || []).filter(p =>
-        !p.cancelled && p.status !== 'reserved' && p.status !== 'cancelled_advance' && p.status !== 'cancelled_sameday' && p.status !== 'cancelled_by_teacher' && p.status !== 'no_show'
-      );
+      const attendees = statsChargedParts(s);
       if (attendees.length === 0) return;
       let sessionRevenue = 0;
       const people = []; // 검수용: 회원별 수강권·단가
@@ -12414,7 +12462,8 @@ function StatsView({ members, trials, sessions, closedDays = [], feeRates, setMe
         const partCat = (s.category === 'private' || p.classType === '개인') ? 'private' : 'group';
         const mismatch = (pass.category === 'group' || pass.category === 'private') && pass.category !== partCat;
         sessionRevenue += perSession || 0;
-        people.push({ name, passType: pass.type || '', amount: perSession || 0, mismatch, partCat, sessKey, memberId: member.id });
+        const chargeNote = p.status === 'no_show' ? ' · 노쇼(차감)' : p.status === 'cancelled_sameday' ? ' · 당일취소(차감)' : '';
+        people.push({ name, passType: (pass.type || '') + chargeNote, amount: perSession || 0, mismatch, partCat, sessKey, memberId: member.id });
       });
       if (!days[s.date]) days[s.date] = { date: s.date, count: 0, totalRevenue: 0, sessions: [] };
       days[s.date].count += 1;
@@ -13581,6 +13630,29 @@ export default function App() {
 
   const toast = (m) => setToastMsg(m);
   const onSendSMS = (payload) => setSmsDialog(payload);
+
+  // 💾 저장 실패 감지 → 화면 위 경고 띠
+  const [saveFailed, setSaveFailed] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  useEffect(() => {
+    const onFail = () => setSaveFailed(true);
+    const onOk = () => setSaveFailed(false);
+    window.addEventListener('sosun-save-failed', onFail);
+    window.addEventListener('sosun-save-ok', onOk);
+    return () => {
+      window.removeEventListener('sosun-save-failed', onFail);
+      window.removeEventListener('sosun-save-ok', onOk);
+    };
+  }, []);
+  // 🔐 로그인 유지: 40분마다 + 앱으로 돌아올 때 토큰 미리 갱신
+  useEffect(() => {
+    if (!authed) return;
+    const refresh = () => { sbEnsureFreshToken(); };
+    const iv = setInterval(refresh, 40 * 60 * 1000);
+    const onVis = () => { if (document.visibilityState === 'visible') refresh(); };
+    document.addEventListener('visibilitychange', onVis);
+    return () => { clearInterval(iv); document.removeEventListener('visibilitychange', onVis); };
+  }, [authed]);
   
   // 🔙 탭 전환 시 스택에 push (뒤로가기 시 이전 탭으로 돌아감)
   // - 탭이 바뀔 때마다 이전 탭으로 돌아갈 수 있는 close 등록
@@ -14476,6 +14548,26 @@ export default function App() {
         <StatsView members={members} trials={trials} sessions={sessions} closedDays={closedDays} feeRates={feeRates} setMembers={setMembers} setSessions={setSessions} toast={toast} />
       )}
       <Toast msg={toastMsg} onDone={() => setToastMsg('')} />
+      {saveFailed && (
+        <div style={{
+          position: 'fixed', left: 12, right: 12, top: 'calc(env(safe-area-inset-top, 0px) + 8px)', zIndex: 9999,
+          background: '#B85450', color: '#FFF', borderRadius: 14, padding: '10px 14px',
+          display: 'flex', alignItems: 'center', gap: 10, boxShadow: '0 6px 20px rgba(0,0,0,0.2)',
+        }}>
+          <div style={{ flex: 1, fontSize: 13, lineHeight: 1.4 }}>
+            <b>⚠ 서버 저장 실패</b><br />
+            <span style={{ fontSize: 11.5, opacity: 0.9 }}>방금 바꾼 내용이 아직 저장되지 않았어요. 앱을 닫지 말고 '다시 저장'을 눌러주세요.</span>
+          </div>
+          <button disabled={retrying} onClick={async () => {
+            setRetrying(true);
+            const ok = await retryPendingSaves();
+            setRetrying(false);
+            toast(ok ? '✓ 저장 완료' : '⚠ 아직 실패 — 인터넷 확인 후 다시 로그인해 주세요');
+          }} style={{ background: '#FFF', color: '#B85450', border: 'none', borderRadius: 10, padding: '8px 12px', fontWeight: 700, fontSize: 13, whiteSpace: 'nowrap' }}>
+            {retrying ? '저장 중…' : '다시 저장'}
+          </button>
+        </div>
+      )}
       {settingsOpen && (
         <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)}
           members={members} sessions={sessions} classLog={classLog} trials={trials}
