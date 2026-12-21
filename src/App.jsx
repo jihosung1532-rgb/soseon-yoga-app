@@ -387,6 +387,7 @@ const K = {
   groupSlots:  { lkey: 'sosun:groupSlots:v8',  table: 'settings', id: 'groupSlots' },
   closedDays:  { lkey: 'sosun:closedDays:v8',  table: 'settings', id: 'closedDays' },
   feeRates:    { lkey: 'sosun:feeRates:v8',    table: 'settings', id: 'feeRates' },
+  careLog:     { lkey: 'sosun:careLog:v8',     table: 'settings', id: 'careLog' },
 };
 
 async function loadKey(k, fallback) {
@@ -742,6 +743,46 @@ function passUnitPrice(pass) {
   if (pass.pricePerSession) return pass.pricePerSession;
   if (pass.price > 0 && pass.totalSessions > 0) return Math.round(pass.price / pass.totalSessions);
   return 0;
+}
+
+// 🗓 휴강·폐강 공지 — 강사앱·회원앱 공통 규칙 (closedDays 항목의 notice 필드)
+//   notice: { on, who: 'all'|'class', banner, popup, headline, msg }
+//   저장된 값이 없으면 기본값: 하루 휴강 = 전체 회원 · 홈 배너로 공지 / 한 수업 폐강 = 공지 안 함
+const NOTICE_DOW = ['일', '월', '화', '수', '목', '금', '토'];
+function noticeJongseong(word) {
+  const ch = (word || '').trim().slice(-1);
+  const code = ch ? ch.charCodeAt(0) - 0xAC00 : -1;
+  if (code < 0 || code > 11171) return -1;
+  return code % 28; // 0 = 받침 없음, 8 = ㄹ받침
+}
+function defaultClosureNotice(c) {
+  const [y, m, d] = String(c.date).split('-').map(Number);
+  const dow = NOTICE_DOW[new Date(y, m - 1, d).getDay()];
+  const raw = (c.reason || '').trim();
+  const r = raw && raw !== '휴무' && raw !== '휴강' ? raw : '';
+  if (!c.time) {
+    const j = noticeJongseong(r);
+    const ro = j > 0 && j !== 8 ? '으로' : '로';
+    return {
+      on: true, who: 'all', banner: true, popup: false,
+      headline: `${m}월 휴무 안내 · ${m}/${d} (${dow})`,
+      msg: `안녕하세요, 소선요가예요.\n${m}월 ${d}일(${dow})은 ${r ? r + ro + ' ' : ''}하루 쉬어요. 그날 수업은 없으니 참고해 주세요.\n다음 수업에서 반갑게 만나요.`,
+    };
+  }
+  return {
+    on: false, who: 'class', banner: true, popup: false,
+    headline: `${m}/${d} (${dow}) ${c.time} 수업 쉬어요`,
+    msg: `안녕하세요, 소선요가예요.\n${m}월 ${d}일(${dow}) ${c.time} 수업은 이번 한 번 쉬어요.${r ? ` (${r})` : ''}\n다른 시간으로 옮기고 싶으시면 예약 탭에서 골라 주세요.`,
+  };
+}
+function resolveClosureNotice(c) {
+  const base = defaultClosureNotice(c);
+  const n = c && c.notice ? c.notice : {};
+  return {
+    ...base, ...n,
+    headline: (n.headline || '').trim() ? n.headline : base.headline,
+    msg: (n.msg || '').trim() ? n.msg : base.msg,
+  };
 }
 
 function computeExpiry(startDate, days) {
@@ -2402,6 +2443,7 @@ function Header({ tab, setTab, onOpenSettings, onRefresh, refreshing }) {
     { id: 'schedule', label: '일정', icon: Calendar },
     { id: 'members', label: '회원', icon: Users },
     { id: 'trials', label: '체험', icon: UserPlus },
+    { id: 'manage', label: '관리', icon: MessageSquare },
     { id: 'classlog', label: '수업 기록', icon: ClipboardList },
     { id: 'stats', label: '통계', icon: TrendingUp },
   ];
@@ -2416,7 +2458,7 @@ function Header({ tab, setTab, onOpenSettings, onRefresh, refreshing }) {
             cursor: 'pointer',
           }}>
             소선요가
-            <span style={{ fontFamily: 'system-ui, sans-serif', fontSize: 10, fontWeight: 500, color: '#9A9A8E', marginLeft: 6, letterSpacing: 0 }}>v150</span>
+            <span style={{ fontFamily: 'system-ui, sans-serif', fontSize: 10, fontWeight: 500, color: '#9A9A8E', marginLeft: 6, letterSpacing: 0 }}>v152</span>
           </div>
         </div>
         <div className="flex items-center gap-1">
@@ -11971,6 +12013,389 @@ function getMonthlyAlerts(targetMonth) {
   return alerts;
 }
 
+/* =========================================================
+   🤝 관리 탭 — 오늘 챙길 회원 / 회원 단계 / 다녀간 회원
+   연락 기록은 settings.careLog 에 저장:
+   { [key]: { count, lastContact: 'YYYY-MM-DD', snoozeUntil: 'YYYY-MM-DD', consent: bool } }
+   key = 'm:<memberId>' (회원) / 't:<체험자 이름_날짜>' (체험자)
+   ========================================================= */
+const CARE_RISK_DAYS = 14;      // 이 일수 넘게 수업 없으면 이탈 위험
+const CARE_CAUTION_DAYS = 8;    // 이 일수 넘게 수업 없으면 주의
+const CARE_GOLDEN_LEFT = 3;     // 남은 회차 이하면 재등록 시기
+const CARE_GOLDEN_DAYS = 14;    // 만료까지 남은 일수 이하면 재등록 시기
+const CARE_TODAY_MAX = 5;       // 오늘 챙길 회원 최대 인원
+const CARE_RECONTACT_DAYS = 14; // 연락 후 다시 띄우기까지 최소 일수
+const RET_STEPS = [0, 30, 90];  // 재등록 안 한 회원: 끝난 직후 · 1개월 · 3개월
+const TRIAL_STEPS = [1, 7, 30]; // 체험만 한 분: 다음 날 · 1주 · 1개월
+
+function careDaysBetween(a, b) {
+  return Math.round((fromYMD(b).getTime() - fromYMD(a).getTime()) / 86400000);
+}
+function careWon(n) {
+  if (!n) return '0원';
+  return n >= 10000 ? `${Math.round(n / 10000).toLocaleString()}만원` : `${n.toLocaleString()}원`;
+}
+function careFirstName(name) {
+  const n = (name || '').trim();
+  return n.length >= 3 ? n.slice(1) : n;
+}
+
+function buildCareData(members, sessions, trials, closedDays, careLog) {
+  const today = toYMD(new Date());
+  const yesterday = toYMD(addDays(new Date(), -1));
+  const log = careLog || {};
+  const active = [];
+  const ended = [];
+  (members || []).forEach(m => {
+    if (m.deleted || m.archived) return;
+    const passes = (m.passes || []).filter(p => !p.archived);
+    const allDates = [...new Set(passes.flatMap(p => p.sessionDates || []))].filter(d => d <= today).sort();
+    const last = allDates[allDates.length - 1] || null;
+    const recent60 = allDates.filter(d => careDaysBetween(d, today) <= 60).length;
+    const prev60 = allDates.filter(d => { const x = careDaysBetween(d, today); return x > 60 && x <= 120; }).length;
+    let noShow = 0, sameDay = 0;
+    Object.entries(sessions || {}).forEach(([k, s]) => {
+      const d = k.slice(0, 10);
+      if (d > today || careDaysBetween(d, today) > 60) return;
+      const part = (s?.participants || []).find(x => x.memberId === m.id);
+      if (!part) return;
+      if (part.status === 'no_show') noShow++;
+      if (part.status === 'cancelled_sameday') sameDay++;
+    });
+    const groupPasses = passes.filter(p => p.category !== 'trial');
+    const live = groupPasses.filter(p => p.startDate && p.expiryDate && p.expiryDate >= today
+      && (p.sessionDates || []).length < (p.totalSessions || 0))
+      .sort((a, b) => a.startDate.localeCompare(b.startDate));
+    const pass = live[0] || null;
+    const base = { m, last, recent60, prev60, noShow, sameDay, passCount: groupPasses.length,
+      daysSince: last ? careDaysBetween(last, today) : null, log: log[`m:${m.id}`] || {} };
+    if (pass) {
+      const left = (pass.totalSessions || 0) - (pass.sessionDates || []).length;
+      const dLeft = careDaysBetween(today, pass.expiryDate);
+      const started = pass.startDate <= today;
+      const since = base.daysSince === null ? (started ? careDaysBetween(pass.startDate, today) : 0) : base.daysSince;
+      let rhythm = null;
+      try {
+        rhythm = rhythmStatus(pass, closedDays, getCancelledDatesForPass(sessions, m.id, pass.id), m.fixedSlots, getGroupAttendDates(sessions, m.id));
+      } catch (e) { rhythm = null; }
+      let stage = 'stable';
+      if (started && since >= CARE_RISK_DAYS) stage = 'risk';
+      else if (left <= CARE_GOLDEN_LEFT || dLeft <= CARE_GOLDEN_DAYS) stage = 'golden';
+      else if (started && since >= CARE_CAUTION_DAYS) stage = 'caution';
+      else if (base.passCount <= 1) stage = 'first';
+      active.push({ ...base, pass, left, dLeft, since, stage, rhythm, prepaid: left * passUnitPrice(pass) });
+    } else {
+      const lastPass = [...groupPasses].sort((a, b) => (b.expiryDate || '').localeCompare(a.expiryDate || ''))[0];
+      if (!lastPass) return;
+      const endDate = [last, lastPass.expiryDate].filter(Boolean).filter(d => d <= today).sort().pop() || last;
+      if (!endDate || careDaysBetween(endDate, today) > 365) return;
+      ended.push({ ...base, lastPass, endDate, endedDays: careDaysBetween(endDate, today) });
+    }
+  });
+
+  // 체험만 하고 등록 안 한 분
+  const memberPhones = new Set((members || []).map(m => (m.phone || '').replace(/\D/g, '')).filter(Boolean));
+  const trialOnly = (trials || []).filter(t => t && t.date && t.date < today && t.status !== '회원전환' && t.status !== '취소'
+      && !memberPhones.has((t.phone || '').replace(/\D/g, '')) && careDaysBetween(t.date, today) <= 365)
+    .map(t => ({ t, key: `t:${t.name}_${t.date}`, daysSince: careDaysBetween(t.date, today), log: log[`t:${t.name}_${t.date}`] || {} }));
+
+  const snoozed = (lg) => (lg.snoozeUntil && lg.snoozeUntil > today) || (lg.lastContact && careDaysBetween(lg.lastContact, today) < CARE_RECONTACT_DAYS);
+
+  // 오늘 챙길 회원
+  const today_ = [];
+  active.forEach(a => {
+    if (snoozed(a.log)) return;
+    const rh = a.rhythm;
+    const rhMiss = rh && rh.expired && (rh.missedDays || []).some(d => careDaysBetween(d, today) <= 3);
+    // 리듬 수련 결석이 최근 3일 안에 생겼고 아직 메꿈이 안 된 경우만 (이미 메꿈된 결석은 연락 불필요)
+    if (a.stage === 'risk') today_.push({ kind: 'risk', a, order: 0 - a.since / 100 });
+    else if (rhMiss) today_.push({ kind: 'rhythm', a, order: 1 });
+    else if (a.stage === 'golden') today_.push({ kind: 'golden', a, order: 2 + a.left / 100 });
+  });
+  today_.sort((x, y) => x.order - y.order);
+
+  const dueStep = (days, count, steps) => count < steps.length && days >= steps[count];
+  const retDue = ended.filter(e => !snoozed(e.log) && dueStep(e.endedDays, e.log.count || 0, RET_STEPS));
+  const trialDue = trialOnly.filter(t => !snoozed(t.log) && dueStep(t.daysSince, t.log.count || 0, TRIAL_STEPS));
+  const resting = [...ended.filter(e => (e.log.count || 0) >= RET_STEPS.length), ...trialOnly.filter(t => (t.log.count || 0) >= TRIAL_STEPS.length)];
+
+  return { today, yesterday, active, ended, trialOnly, todayList: today_.slice(0, CARE_TODAY_MAX), todayTotal: today_.length, retDue, trialDue, resting };
+}
+
+function careDraft(kind, x) {
+  const hi = (nm) => `${careFirstName(nm)}님, 소선요가예요.\n`;
+  if (kind === 'risk') {
+    const a = x;
+    return hi(a.m.name) + `한동안 못 뵈어서 안부 여쭤요. 요즘 컨디션은 괜찮으세요? 시간대가 안 맞으시면 편한 요일·시간 말씀해 주세요. 남은 ${a.left}회는 ${a.pass.expiryDate.slice(5).replace('-', '/')}까지 쓰실 수 있어요.`;
+  }
+  if (kind === 'golden') {
+    const a = x;
+    return hi(a.m.name) + `꾸준히 나와 주셔서 몸이 많이 달라지셨을 것 같아요. 남은 ${a.left}회 이후에도 이어가실 수 있게 다음 수강권 같이 정해볼까요? 수업 끝나고 잠깐 이야기 나눠요.`;
+  }
+  if (kind === 'rhythm') {
+    const a = x;
+    const left = a.rhythm && a.rhythm.remaining ? ` 리듬 수련 완주까지 ${a.rhythm.remaining}회 남으셨는데,` : '';
+    return hi(a.m.name) + `지난 수업에서 못 뵈어서 연락드려요.${left} 이번 주 월요일 소그룹에 오시면 메꿈으로 인정돼요. 자리 잡아드릴까요?`;
+  }
+  if (kind === 'ended') {
+    const e = x;
+    const step = e.log.count || 0;
+    if (step === 0) return hi(e.m.name) + `그동안 함께 수련해 주셔서 감사했어요. 다시 이어가고 싶으실 때 언제든 편하게 연락 주세요. 편한 시간 말씀해 주시면 자리 맞춰드릴게요.`;
+    return hi(e.m.name) + `요즘 잘 지내고 계시죠? 날이 바뀌면 몸도 다시 뻐근해지기 쉬운데, 생각나시면 언제든 수업 한 번 오세요. 반갑게 맞을게요.`;
+  }
+  const t = x.t;
+  const step = x.log.count || 0;
+  const pain = (t.painPoints || '').trim();
+  if (step === 0) return hi(t.name) + `체험 와주셔서 감사했어요.${pain ? ` ${pain.split(/[·,]/)[0]}은 좀 어떠세요?` : ''} 처음엔 몸이 뻐근하실 수 있는데 자연스러운 거예요. 궁금한 점 있으시면 편하게 물어봐 주세요.`;
+  return hi(t.name) + `지난번 체험 때 생각이 나서 안부 여쭤요.${pain ? ` ${pain.split(/[·,]/)[0]}은 요즘 괜찮으세요?` : ''} 언제든 편하실 때 다시 오시면 반갑게 맞을게요.`;
+}
+
+function ManageView({ members, sessions, trials, closedDays = [], careLog = {}, setCareLog, toast, onSendSMS }) {
+  const [view, setView] = useState('today');
+  const [openStage, setOpenStage] = useState('golden');
+  const [retTab, setRetTab] = useState('ended');
+  const [sheet, setSheet] = useState(null); // { kind, key, name, phone, tag, why, rows, msg }
+
+  const data = useMemo(() => buildCareData(members, sessions, trials, closedDays, careLog),
+    [members, sessions, trials, closedDays, careLog]);
+
+  const writeLog = async (key, patch, msg) => {
+    const next = { ...(careLog || {}), [key]: { ...((careLog || {})[key] || {}), ...patch } };
+    setCareLog(next);
+    await saveKey(K.careLog, next);
+    if (msg) toast && toast(msg);
+  };
+
+  const TAG = {
+    risk: { label: '이탈 위험', bg: '#B85450', fg: '#FFF' },
+    golden: { label: '재등록 시기', bg: '#F2D99A', fg: '#4A3A10' },
+    rhythm: { label: '리듬 수련', bg: '#DCE7DC', fg: theme.accent },
+    ended: { label: '재등록 안 함', bg: theme.cardAlt2, fg: theme.inkSoft },
+    trial: { label: '체험만 함', bg: theme.cardAlt2, fg: theme.inkSoft },
+  };
+  const Tag = ({ k }) => (
+    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded" style={{ backgroundColor: TAG[k].bg, color: TAG[k].fg }}>{TAG[k].label}</span>
+  );
+
+  const openMember = (kind, a) => {
+    const rows = kind === 'ended'
+      ? [['끝난 수강권', `${a.lastPass.type || ''} · ${a.endDate.slice(5).replace('-', '/')} 종료`], ['등록 횟수', `${a.passCount}번`], ['마지막 수업', a.last ? `${a.last.slice(5).replace('-', '/')} (${a.daysSince}일 전)` : '-'], ['연락', `${a.log.count || 0} / ${RET_STEPS.length}회`]]
+      : [['최근 60일 수업', `${a.recent60}회 (그 전 ${a.prev60}회)`], ['마지막 수업', a.last ? `${a.last.slice(5).replace('-', '/')} (${a.daysSince}일 전)` : '아직 없음'], ['남은 회차 · 만료', `${a.left}회 · ${a.pass.expiryDate.slice(5).replace('-', '/')} (D-${a.dLeft})`], ['노쇼 · 당일취소', `${a.noShow}회 · ${a.sameDay}회`], ['걸린 선수금', careWon(a.prepaid)]];
+    if (kind === 'rhythm' && a.rhythm) rows.unshift(['리듬 수련', a.rhythm.message || '']);
+    const why = kind === 'risk' ? `${a.since}일째 수업이 없어요. 바쁜 건지, 몸이 불편한 건지, 시간대가 안 맞는 건지에 따라 연락 방법이 달라져요.`
+      : kind === 'golden' ? `남은 회차 ${a.left}회, 만료 D-${a.dLeft}예요. ${a.passCount <= 1 ? '첫 수강권이라 재등록 안내를 놓치면 가장 많이 떠나는 구간이에요.' : '다음 수강권을 미리 이야기하기 좋은 때예요.'}`
+      : kind === 'rhythm' ? '리듬 수련 중에 결석이 생겼어요. 이번 주 월요일 소그룹에 오시면 메꿈으로 인정돼요.'
+      : `수강권이 끝난 지 ${a.endedDays}일 됐어요.`;
+    setSheet({ kind, key: `m:${a.m.id}`, name: a.m.name, phone: a.m.phone, why, rows, msg: careDraft(kind, a), consent: !!a.log.consent });
+  };
+  const openTrial = (x) => {
+    const t = x.t;
+    setSheet({ kind: 'trial', key: x.key, name: t.name, phone: t.phone, consent: !!x.log.consent,
+      why: `체험한 지 ${x.daysSince}일 됐어요.${t.painPoints ? ` 체험 때 ${t.painPoints}을(를) 말씀하셨어요.` : ''}`,
+      rows: [['체험일', `${t.date.slice(5).replace('-', '/')} ${t.time || ''}`], ['유입', t.source || '-'], ['경험', t.experience || '-'], ['불편 부위', t.painPoints || '-'], ['연락', `${x.log.count || 0} / ${TRIAL_STEPS.length}회`]],
+      msg: careDraft('trial', x) });
+  };
+
+  const segBtn = (k, label) => (
+    <button key={k} role="tab" aria-selected={view === k} onClick={() => setView(k)}
+      className="h-9 rounded-lg text-[12.5px]"
+      style={view === k ? { backgroundColor: theme.card, color: theme.ink, fontWeight: 700 } : { backgroundColor: 'transparent', color: theme.inkSoft }}>
+      {label}
+    </button>
+  );
+
+  const Card = ({ children, onClick }) => (
+    <button onClick={onClick} className="w-full text-left rounded-2xl p-3.5 space-y-2"
+      style={{ backgroundColor: theme.card, border: `1px solid ${theme.line}` }}>{children}</button>
+  );
+
+  const stageDefs = [
+    { k: 'first', label: '첫 수강권', desc: '첫 등록 · 이탈이 가장 많은 구간', dot: theme.cardAlt2, fg: theme.ink, n: '1' },
+    { k: 'stable', label: '안정', desc: '두 번째 이상 · 꾸준히 출석', dot: '#DCE7DC', fg: theme.accent, n: '2' },
+    { k: 'caution', label: '주의', desc: `${CARE_CAUTION_DAYS}일 넘게 수업 없음`, dot: '#EFE6D2', fg: '#5E5030', n: '3' },
+    { k: 'golden', label: '재등록 골든타임', desc: `남은 ${CARE_GOLDEN_LEFT}회 이하 · 만료 ${CARE_GOLDEN_DAYS}일 이내`, dot: '#F2D99A', fg: '#4A3A10', n: '4' },
+    { k: 'risk', label: '이탈 위험', desc: `${CARE_RISK_DAYS}일 넘게 수업 없음`, dot: '#F3DAD5', fg: '#B85450', n: '!' },
+  ];
+  const totalPrepaid = data.active.reduce((s, a) => s + a.prepaid, 0);
+  const atRisk = data.active.filter(a => a.stage === 'risk' || a.stage === 'golden').reduce((s, a) => s + a.prepaid, 0);
+
+  return (
+    <div className="px-4 pt-4 pb-24 space-y-3">
+      <div role="tablist" aria-label="관리 보기" className="grid grid-cols-3 gap-1 p-1 rounded-xl" style={{ backgroundColor: theme.cardAlt2 }}>
+        {segBtn('today', '오늘 챙길')}
+        {segBtn('stages', '회원 단계')}
+        {segBtn('returning', '다녀간 회원')}
+      </div>
+
+      {view === 'today' && (
+        <>
+          <div className="rounded-2xl p-4 space-y-1.5" style={{ backgroundColor: theme.accent, color: '#FFF' }}>
+            <div className="text-[12px]" style={{ opacity: 0.85 }}>오늘 아침 · 회원 챙기기</div>
+            <div className="text-[22px] font-bold" style={{ fontFamily: theme.serif }}>오늘 연락할 회원 {data.todayList.length}명</div>
+            <div className="text-[11.5px]" style={{ opacity: 0.85 }}>
+              이탈 위험 {data.active.filter(a => a.stage === 'risk').length}명 · 재등록 시기 {data.active.filter(a => a.stage === 'golden').length}명 · 걸린 선수금 {careWon(atRisk)}
+            </div>
+          </div>
+          {data.todayList.length === 0 ? (
+            <div className="text-center py-10 text-[13px] leading-relaxed" style={{ color: theme.inkSoft }}>
+              오늘 챙길 회원이 없어요.<br />연락한 회원은 {CARE_RECONTACT_DAYS}일 동안 다시 뜨지 않아요.
+            </div>
+          ) : data.todayList.map(({ kind, a }) => (
+            <Card key={a.m.id} onClick={() => openMember(kind, a)}>
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-1.5"><Tag k={kind} /><b className="text-[14px]" style={{ color: theme.ink }}>{a.m.name}</b></div>
+                <span className="text-[11px]" style={{ color: theme.inkSoft }}>
+                  {kind === 'golden' ? `만료 D-${a.dLeft}` : kind === 'rhythm' && a.rhythm ? `도전 ${a.rhythm.attendedDays} / ${a.rhythm.requiredDays}회` : `선수금 ${careWon(a.prepaid)}`}
+                </span>
+              </div>
+              <div className="text-[14px] font-bold" style={{ color: theme.ink }}>
+                {kind === 'risk' ? `${a.since}일째 수업 없음` : kind === 'golden' ? `남은 ${a.left}회 · 다음 수강권 상담할 때` : '결석 · 월요일반으로 메꿈 가능'}
+              </div>
+              <div className="grid grid-cols-4 gap-1 rounded-xl py-2 text-center" style={{ backgroundColor: theme.bg }}>
+                {[['최근 60일', `${a.recent60}회`], ['마지막 수업', a.last ? `${a.daysSince}일 전` : '-'], ['남은 회차', `${a.left}회`], ['당일취소', `${a.sameDay}회`]].map(([k, v]) => (
+                  <div key={k}><div className="text-[10px]" style={{ color: theme.inkSoft }}>{k}</div><b className="text-[13px]" style={{ color: theme.ink }}>{v}</b></div>
+                ))}
+              </div>
+            </Card>
+          ))}
+          {data.todayTotal > data.todayList.length && (
+            <div className="text-[11px] text-center" style={{ color: theme.inkSoft }}>그 밖에 {data.todayTotal - data.todayList.length}명은 내일 이어서 보여드려요</div>
+          )}
+        </>
+      )}
+
+      {view === 'stages' && (
+        <>
+          <div className="rounded-2xl p-4 grid grid-cols-2 gap-2" style={{ backgroundColor: theme.card, border: `1px solid ${theme.line}` }}>
+            <div><div className="text-[11px]" style={{ color: theme.inkSoft }}>미사용 선수금</div><b className="text-[18px]" style={{ color: theme.accent }}>{totalPrepaid.toLocaleString()}원</b></div>
+            <div><div className="text-[11px]" style={{ color: theme.inkSoft }}>위험·재등록에 걸린 돈</div><b className="text-[18px]" style={{ color: '#B85450' }}>{atRisk.toLocaleString()}원</b></div>
+            <div className="col-span-2 text-[10.5px]" style={{ color: theme.inkSoft }}>관리 중인 회원 {data.active.length}명 · 남은 회차 × 회당 단가로 계산</div>
+          </div>
+          {stageDefs.map(st => {
+            const people = data.active.filter(a => a.stage === st.k);
+            const money = people.reduce((s, a) => s + a.prepaid, 0);
+            const open = openStage === st.k;
+            return (
+              <div key={st.k} className="rounded-2xl overflow-hidden" style={{ backgroundColor: theme.card, border: `1px solid ${theme.line}` }}>
+                <button onClick={() => setOpenStage(open ? null : st.k)} aria-expanded={open} className="w-full flex items-center gap-3 px-3.5 py-3 text-left">
+                  <span className="w-7 h-7 rounded-full flex items-center justify-center text-[12px] font-bold flex-none" style={{ backgroundColor: st.dot, color: st.fg }}>{st.n}</span>
+                  <span className="flex-1"><b className="block text-[14px]" style={{ color: theme.ink }}>{st.label}</b><span className="text-[11px]" style={{ color: theme.inkSoft }}>{st.desc}</span></span>
+                  <span className="text-right"><b className="block text-[15px]" style={{ color: theme.ink }}>{people.length}명</b><span className="text-[10.5px]" style={{ color: theme.inkSoft }}>{careWon(money)}</span></span>
+                </button>
+                {open && (
+                  <div className="px-3.5 pb-3 space-y-1.5">
+                    {people.length === 0 ? <div className="text-[11.5px] py-1" style={{ color: theme.inkSoft }}>해당 회원이 없어요</div>
+                      : people.sort((x, y) => (y.since || 0) - (x.since || 0)).map(a => (
+                        <button key={a.m.id} onClick={() => openMember(st.k === 'risk' ? 'risk' : 'golden', a)}
+                          className="w-full flex justify-between rounded-lg px-3 py-2 text-[12px]" style={{ backgroundColor: theme.bg, color: theme.ink }}>
+                          <b>{a.m.name}</b>
+                          <span style={{ color: theme.inkSoft }}>{st.k === 'risk' || st.k === 'caution' ? `${a.since}일째 수업 없음` : `남은 ${a.left}회 · D-${a.dLeft}`}</span>
+                        </button>
+                      ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </>
+      )}
+
+      {view === 'returning' && (
+        <>
+          <div className="grid grid-cols-2 gap-1.5">
+            {[['ended', `재등록 안 함 · ${data.retDue.length}`], ['trial', `체험만 함 · ${data.trialDue.length}`]].map(([k, label]) => (
+              <button key={k} onClick={() => setRetTab(k)} className="h-10 rounded-lg text-[12.5px]"
+                style={retTab === k ? { backgroundColor: theme.accent, color: '#FFF', fontWeight: 700 } : { backgroundColor: theme.card, color: theme.inkSoft, border: `1px solid ${theme.line}` }}>
+                {label}
+              </button>
+            ))}
+          </div>
+          <div className="text-[11px] px-1" style={{ color: theme.inkSoft }}>
+            {retTab === 'ended' ? '끝난 직후 · 1개월 · 3개월에 연락할 차례로 떠요. 3번 연락하면 쉬어요.' : '체험 다음 날 · 1주 · 1개월에 연락할 차례로 떠요. 3번 연락하면 쉬어요.'}
+          </div>
+          {(retTab === 'ended' ? data.retDue : data.trialDue).length === 0 && (
+            <div className="text-center py-8 text-[13px]" style={{ color: theme.inkSoft }}>지금 연락할 차례인 분이 없어요</div>
+          )}
+          {retTab === 'ended' && data.retDue.map(e => (
+            <Card key={e.m.id} onClick={() => openMember('ended', e)}>
+              <div className="flex items-center justify-between"><b className="text-[14px]" style={{ color: theme.ink }}>{e.m.name}</b>
+                <span className="text-[10.5px] font-bold px-1.5 py-0.5 rounded" style={e.log.consent ? { backgroundColor: '#DCE7DC', color: theme.accent } : { backgroundColor: '#F2E4BF', color: '#6B5320' }}>{e.log.consent ? '소식 수신 동의' : '동의 없음 · 안부만'}</span></div>
+              <div className="text-[12.5px]" style={{ color: theme.inkSoft }}>{e.lastPass.type || '수강권'} 끝난 지 {e.endedDays}일 · 총 {e.passCount}번 등록</div>
+              <div className="flex justify-between text-[11px]" style={{ color: theme.inkMute }}><span>{e.log.lastContact ? `마지막 연락 ${e.log.lastContact.slice(5).replace('-', '/')}` : '아직 연락 안 함'}</span><span>연락 {e.log.count || 0} / {RET_STEPS.length}회</span></div>
+            </Card>
+          ))}
+          {retTab === 'trial' && data.trialDue.map(x => (
+            <Card key={x.key} onClick={() => openTrial(x)}>
+              <div className="flex items-center justify-between"><b className="text-[14px]" style={{ color: theme.ink }}>{x.t.name}</b>
+                <span className="text-[10.5px] font-bold px-1.5 py-0.5 rounded" style={x.log.consent ? { backgroundColor: '#DCE7DC', color: theme.accent } : { backgroundColor: '#F2E4BF', color: '#6B5320' }}>{x.log.consent ? '소식 수신 동의' : '동의 없음 · 안부만'}</span></div>
+              <div className="text-[12.5px]" style={{ color: theme.inkSoft }}>체험 {x.daysSince}일 전{x.t.painPoints ? ` · ${x.t.painPoints}` : ''}{x.t.source ? ` · ${x.t.source}` : ''}</div>
+              <div className="flex justify-between text-[11px]" style={{ color: theme.inkMute }}><span>{x.log.lastContact ? `마지막 연락 ${x.log.lastContact.slice(5).replace('-', '/')}` : '아직 연락 안 함'}</span><span>연락 {x.log.count || 0} / {TRIAL_STEPS.length}회</span></div>
+            </Card>
+          ))}
+          {data.resting.length > 0 && (
+            <div className="rounded-xl px-3.5 py-2.5 text-[12px]" style={{ backgroundColor: theme.cardAlt, color: theme.inkSoft }}>
+              쉬는 중 {data.resting.length}명 · 3번 연락에 답이 없어 목록에서 쉬고 있어요
+            </div>
+          )}
+        </>
+      )}
+
+      {sheet && (
+        <div className="fixed inset-0 z-50 flex items-end" style={{ backgroundColor: 'rgba(40,42,36,0.55)' }} onClick={() => setSheet(null)}>
+          <div className="w-full max-w-md mx-auto rounded-t-3xl p-4 pb-6 space-y-3 overflow-y-auto" style={{ backgroundColor: theme.bg, maxHeight: '92vh' }} onClick={e => e.stopPropagation()}>
+            <div className="flex items-center justify-between">
+              <div className="space-y-1"><Tag k={sheet.kind} /><div className="text-[20px] font-bold" style={{ fontFamily: theme.serif, color: theme.ink }}>{sheet.name}</div></div>
+              <button aria-label="닫기" onClick={() => setSheet(null)} className="w-11 h-11 flex items-center justify-center" style={{ color: theme.inkSoft }}><X size={18} /></button>
+            </div>
+            <div className="text-[13px] leading-relaxed" style={{ color: theme.inkSoft }}>{sheet.why}</div>
+            <div className="rounded-xl px-3.5" style={{ backgroundColor: theme.card, border: `1px solid ${theme.line}` }}>
+              {sheet.rows.map(([k, v], i) => (
+                <div key={k} className="flex justify-between py-2 text-[12.5px]" style={{ borderTop: i ? `1px solid ${theme.lineLight || theme.line}` : 'none' }}>
+                  <span style={{ color: theme.inkSoft }}>{k}</span><b style={{ color: theme.ink }}>{v}</b>
+                </div>
+              ))}
+            </div>
+            {(sheet.kind === 'ended' || sheet.kind === 'trial') && (
+              <label className="flex items-center gap-2 text-[12px]" style={{ color: theme.ink }}>
+                <input type="checkbox" checked={sheet.consent} onChange={async (e) => {
+                  const v = e.target.checked;
+                  setSheet({ ...sheet, consent: v });
+                  await writeLog(sheet.key, { consent: v });
+                }} />
+                소식·이벤트 문자 수신 동의 받음 <span style={{ color: theme.inkMute }}>(할인 안내는 동의한 분께만, 앞에 (광고) 표시)</span>
+              </label>
+            )}
+            <div className="space-y-1.5">
+              <label htmlFor="care-msg" className="text-[13px] font-bold" style={{ color: theme.ink }}>보낼 문구 <span className="text-[11px] font-normal" style={{ color: theme.inkSoft }}>· 고쳐 쓸 수 있어요</span></label>
+              <textarea id="care-msg" value={sheet.msg} onChange={e => setSheet({ ...sheet, msg: e.target.value })} rows={6}
+                className="w-full px-3 py-2.5 rounded-xl text-[13px] leading-relaxed" style={{ border: `1px solid ${theme.line}`, backgroundColor: theme.card, resize: 'none' }} />
+            </div>
+            <div className="grid grid-cols-3 gap-1.5">
+              <button onClick={async () => { try { await navigator.clipboard.writeText(sheet.msg); toast && toast('✓ 문구를 복사했어요'); } catch (e) { toast && toast('복사가 안 돼요. 길게 눌러 복사해 주세요'); } }}
+                className="h-11 rounded-xl text-[12.5px] font-bold" style={{ backgroundColor: theme.card, border: `1px solid ${theme.line}`, color: theme.ink }}>문구 복사</button>
+              <button onClick={() => sheet.phone && onSendSMS && onSendSMS({ phone: sheet.phone, name: sheet.name, template: sheet.msg })} disabled={!sheet.phone}
+                className="h-11 rounded-xl text-[12.5px] font-bold" style={{ backgroundColor: theme.card, border: `1px solid ${theme.line}`, color: theme.ink, opacity: sheet.phone ? 1 : 0.4 }}>문자 보내기</button>
+              <a href={sheet.phone ? `tel:${sheet.phone.replace(/\D/g, '')}` : undefined}
+                className="h-11 rounded-xl text-[12.5px] font-bold flex items-center justify-center" style={{ backgroundColor: theme.card, border: `1px solid ${theme.line}`, color: theme.ink, opacity: sheet.phone ? 1 : 0.4 }}>전화 걸기</a>
+            </div>
+            <button onClick={async () => {
+              const cur = (careLog || {})[sheet.key] || {};
+              const key = sheet.key;
+              setSheet(null);
+              await writeLog(key, { count: (cur.count || 0) + 1, lastContact: toYMD(new Date()), snoozeUntil: null }, '✓ 연락 완료로 표시했어요');
+            }} className="w-full h-12 rounded-xl text-[14px] font-bold" style={{ backgroundColor: theme.accent, color: '#FFF' }}>연락했어요</button>
+            <button onClick={async () => {
+              const key = sheet.key;
+              setSheet(null);
+              await writeLog(key, { snoozeUntil: toYMD(addDays(new Date(), 3)) }, '3일 뒤에 다시 보여드릴게요');
+            }} className="w-full h-10 text-[12.5px]" style={{ color: theme.inkSoft }}>3일 뒤에 다시 보기</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function StatsView({ members, trials, sessions, closedDays = [], feeRates, setMembers, setSessions, toast }) {
   const now = new Date();
   const [monthOffset, setMonthOffset] = useState(0);
@@ -13193,7 +13618,9 @@ function GroupSlotsManager({ groupSlots, setGroupSlots, toast }) {
   );
 }
 
-function SettingsModal({ open, onClose, members, sessions, classLog, trials, setMembers, setSessions, setClassLog, setTrials, groupSlots, setGroupSlots, feeRates, setFeeRates, toast }) {
+function SettingsModal({ open, onClose, members, sessions, classLog, trials, setMembers, setSessions, setClassLog, setTrials, groupSlots, setGroupSlots, feeRates, setFeeRates, closedDays = [], setClosedDays, toast }) {
+  const [showPastClosed, setShowPastClosed] = useState(false);
+  const [noticeEdit, setNoticeEdit] = useState(null); // { idx, draft }
   const fileRef = useRef();
   const [importMode, setImportMode] = useState(null); // null | 'overwrite' | 'merge'
   const [pendingImport, setPendingImport] = useState(null);
@@ -13293,6 +13720,160 @@ function SettingsModal({ open, onClose, members, sessions, classLog, trials, set
   return (
     <Modal open={open} onClose={onClose} title="설정" maxWidth="max-w-md">
       <div className="space-y-4">
+        {/* 🗓 휴강·폐강 목록 + 공지 설정 — 일정 화면에 안 보이는 기록까지 확인·삭제, 회원앱 공지 여부·대상·문구 편집 */}
+        {(() => {
+          const todayStr = toYMD(new Date());
+          const DOW = ['일', '월', '화', '수', '목', '금', '토'];
+          const list = (closedDays || [])
+            .map((c, idx) => ({ ...c, idx }))
+            .filter(c => c.date && (showPastClosed || c.date >= todayStr))
+            .sort((a, b) => (a.date + (a.time || '')).localeCompare(b.date + (b.time || '')));
+          const pastCount = (closedDays || []).filter(c => c.date && c.date < todayStr).length;
+          const saveList = async (next, msg) => {
+            setClosedDays && setClosedDays(next);
+            await saveKey(K.closedDays, next);
+            toast && toast(msg);
+          };
+          const remove = async (c) => {
+            const label = `${c.date}${c.time ? ' ' + c.time + ' 수업 폐강' : ' 하루 휴강'}`;
+            if (!confirm(`${label} 기록을 지울까요?\n회원앱 공지와 일정에서도 사라져요.`)) return;
+            await saveList((closedDays || []).filter((_, i) => i !== c.idx), '✓ 삭제했어요');
+          };
+          const pick = (on) => ({
+            backgroundColor: on ? theme.accent : theme.card, color: on ? '#FFF' : theme.ink,
+            border: `1px solid ${on ? theme.accent : theme.line}`,
+          });
+          const noticeLine = (c) => {
+            const n = resolveClosureNotice(c);
+            if (!n.on) return '공지 안 함';
+            const ways = [n.banner ? '홈 배너' : '', n.popup ? '알림창' : ''].filter(Boolean).join(' + ') || '방식 미선택';
+            return `공지 중 · ${n.who === 'all' ? '전체 회원' : (c.time ? `${c.time} 수업 회원` : '그날 수업 회원')} · ${ways}`;
+          };
+
+          // ── 공지 편집 화면 ──
+          if (noticeEdit) {
+            const c = (closedDays || [])[noticeEdit.idx];
+            if (!c) { setTimeout(() => setNoticeEdit(null), 0); return null; }
+            const d = noticeEdit.draft;
+            const set = (x) => setNoticeEdit({ ...noticeEdit, draft: { ...d, ...x } });
+            const dow = DOW[fromYMD(c.date).getDay()];
+            const body = (d.msg || '').split('\n').slice(1).join(' ') || d.msg || '';
+            return (
+              <div className="rounded-2xl p-3 space-y-3" style={{ backgroundColor: theme.cardAlt }}>
+                <div className="flex items-center gap-2">
+                  <button onClick={() => setNoticeEdit(null)} aria-label="뒤로" className="w-9 h-9 flex items-center justify-center rounded-full" style={{ color: theme.ink }}>
+                    <ChevronLeft size={18} />
+                  </button>
+                  <div>
+                    <div className="text-sm font-bold" style={{ color: theme.ink }}>{c.date.slice(5).replace('-', '/')} ({dow})</div>
+                    <div className="text-[11px]" style={{ color: theme.inkSoft }}>{c.time ? `${c.time} 수업만 폐강` : '하루 휴강'}</div>
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  <div className="text-[12px] font-bold" style={{ color: theme.ink }}>회원앱에 공지할까요?</div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button onClick={() => set({ on: true })} className="h-10 rounded-lg text-[12px] font-semibold" style={pick(d.on)}>공지해요</button>
+                    <button onClick={() => set({ on: false })} className="h-10 rounded-lg text-[12px] font-semibold" style={pick(!d.on)}>공지 안 해요</button>
+                  </div>
+                </div>
+                {d.on && (
+                  <>
+                    <div className="space-y-1.5">
+                      <div className="text-[12px] font-bold" style={{ color: theme.ink }}>누구에게</div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button onClick={() => set({ who: 'all' })} className="h-10 rounded-lg text-[12px] font-semibold" style={pick(d.who === 'all')}>전체 회원</button>
+                        <button onClick={() => set({ who: 'class' })} className="h-10 rounded-lg text-[12px] font-semibold" style={pick(d.who === 'class')}>{c.time ? `${c.time} 수업 회원만` : '그날 수업 회원만'}</button>
+                      </div>
+                    </div>
+                    <div className="space-y-1.5">
+                      <div className="text-[12px] font-bold" style={{ color: theme.ink }}>어떻게 (여러 개 선택 가능)</div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button onClick={() => set({ banner: !d.banner })} className="h-10 rounded-lg text-[12px] font-semibold" style={pick(d.banner)}>홈 상단 배너</button>
+                        <button onClick={() => set({ popup: !d.popup })} className="h-10 rounded-lg text-[12px] font-semibold" style={pick(d.popup)}>앱 열 때 알림창</button>
+                      </div>
+                    </div>
+                    <div className="space-y-1.5">
+                      <div className="flex items-baseline justify-between">
+                        <label htmlFor="notice-headline" className="text-[12px] font-bold" style={{ color: theme.ink }}>배너 제목</label>
+                        <button onClick={() => { const b = defaultClosureNotice(c); set({ headline: b.headline, msg: b.msg }); }}
+                          className="text-[11px] underline" style={{ color: theme.accent }}>처음 문구로 되돌리기</button>
+                      </div>
+                      <input id="notice-headline" value={d.headline} onChange={e => set({ headline: e.target.value })}
+                        className="w-full px-3 py-2 rounded-lg text-[13px]" style={{ border: `1px solid ${theme.line}`, backgroundColor: theme.card }} />
+                      <label htmlFor="notice-msg" className="block text-[12px] font-bold pt-1" style={{ color: theme.ink }}>안내 문구</label>
+                      <textarea id="notice-msg" value={d.msg} onChange={e => set({ msg: e.target.value })} rows={5}
+                        className="w-full px-3 py-2 rounded-lg text-[13px] leading-relaxed" style={{ border: `1px solid ${theme.line}`, backgroundColor: theme.card, resize: 'none' }} />
+                    </div>
+                    <div className="space-y-1">
+                      <div className="text-[11px]" style={{ color: theme.inkSoft }}>회원앱 미리보기</div>
+                      <div className="rounded-xl px-3 py-2.5" style={{ backgroundColor: '#F3E8C8', border: '1px solid #C9A961' }}>
+                        <div className="text-[12.5px] font-bold" style={{ color: '#4A3A0F' }}>{d.headline}</div>
+                        <div className="text-[11.5px] mt-0.5" style={{ color: '#6B5218' }}>{body.length > 46 ? body.slice(0, 46) + '…' : body}</div>
+                      </div>
+                    </div>
+                  </>
+                )}
+                <button onClick={async () => {
+                  const next = (closedDays || []).map((x, i) => i === noticeEdit.idx ? { ...x, notice: { ...d } } : x);
+                  setNoticeEdit(null);
+                  await saveList(next, d.on ? '✓ 공지를 저장했어요' : '✓ 공지 없이 저장했어요');
+                }} className="w-full h-11 rounded-xl text-[13px] font-bold" style={{ backgroundColor: theme.accent, color: '#FFF' }}>저장</button>
+              </div>
+            );
+          }
+
+          return (
+            <div className="rounded-2xl p-3" style={{ backgroundColor: theme.cardAlt }}>
+              <div className="font-bold text-sm mb-1" style={{ color: theme.ink }}>🗓 휴강·폐강 목록</div>
+              <div className="text-[10px] mb-2" style={{ color: theme.inkMute }}>
+                항목을 누르면 회원앱에 공지할지, 누구에게, 어떤 문구로 할지 정할 수 있어요.
+              </div>
+              {list.length === 0 ? (
+                <div className="text-[11px] py-2" style={{ color: theme.inkMute }}>앞으로 예정된 휴강·폐강이 없어요</div>
+              ) : (
+                <div className="space-y-1.5">
+                  {list.map(c => {
+                    const dow = DOW[fromYMD(c.date).getDay()];
+                    const shown = !c.time || (groupSlots || []).includes(c.time);
+                    const n = resolveClosureNotice(c);
+                    return (
+                      <div key={`${c.date}_${c.time || 'all'}_${c.idx}`} className="flex items-center gap-2 px-3 py-2 rounded-xl"
+                        style={{ backgroundColor: theme.card, border: `1px solid ${theme.line}`, opacity: c.date < todayStr ? 0.6 : 1 }}>
+                        <button onClick={() => setNoticeEdit({ idx: c.idx, draft: resolveClosureNotice(c) })}
+                          className="flex-1 min-w-0 text-left">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-[12px] font-semibold" style={{ color: theme.ink }}>{c.date.slice(5).replace('-', '/')} ({dow})</span>
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded"
+                              style={c.time ? { backgroundColor: theme.cardAlt2, color: theme.inkSoft } : { backgroundColor: theme.accent, color: '#FFF' }}>
+                              {c.time ? `${c.time} 수업만 폐강` : '하루 휴강'}
+                            </span>
+                          </div>
+                          <div className="text-[10.5px] mt-0.5" style={{ color: n.on ? theme.accent : theme.inkMute, fontWeight: n.on ? 700 : 400 }}>{noticeLine(c)}</div>
+                          {(c.reason || !shown) && (
+                            <div className="text-[10px] mt-0.5" style={{ color: shown ? theme.inkMute : '#B85450' }}>
+                              {c.reason || ''}{c.reason && !shown ? ' · ' : ''}{!shown ? '지금 시간표에 없는 시간 · 일정에 안 보여요' : ''}
+                            </div>
+                          )}
+                        </button>
+                        <button onClick={() => remove(c)} aria-label="삭제"
+                          className="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold"
+                          style={{ backgroundColor: theme.cardAlt2, color: '#B85450' }}>
+                          삭제
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              {pastCount > 0 && (
+                <button onClick={() => setShowPastClosed(v => !v)} className="mt-2 text-[10.5px] underline" style={{ color: theme.inkMute }}>
+                  {showPastClosed ? '지난 기록 숨기기' : `지난 기록 ${pastCount}개 보기`}
+                </button>
+              )}
+            </div>
+          );
+        })()}
+
         {/* 💳 수수료율 설정 */}
         <div className="rounded-2xl p-3" style={{ backgroundColor: theme.cardAlt }}>
           <div className="font-bold text-sm mb-1" style={{ color: theme.ink }}>💳 결제 수수료율 설정</div>
@@ -13620,6 +14201,7 @@ export default function App() {
   const DEFAULT_FEE_RATES = { 카드: 0.0215, 신한카드: 0.0215, 체크카드: 0.015, 지역화폐: 0.0151, 계좌이체: 0, 현금: 0 };
   const [feeRates, setFeeRates] = useState(DEFAULT_FEE_RATES);
   const [closedDays, setClosedDays] = useState([]); // [{date: 'YYYY-MM-DD', reason: '...'}]
+  const [careLog, setCareLog] = useState({}); // 관리 탭 연락 기록
   const [ready, setReady] = useState(false);
   const [authed, setAuthed] = useState(false);
   const [loginLoading, setLoginLoading] = useState(false);
@@ -13846,6 +14428,7 @@ export default function App() {
     const sc = await loadKey(K.smsConfirmed, {});
     const gs = await loadKey(K.groupSlots, DEFAULT_GROUP_SLOTS);
     const cd = await loadKey(K.closedDays, []);
+    const cl = await loadKey(K.careLog, {});
     const fr = await loadKey(K.feeRates, null);
     if (fr) setFeeRates(fr);
     
@@ -14412,6 +14995,7 @@ export default function App() {
     setDashDismiss(dd); setSmsConfirmed(sc);
     setGroupSlots(Array.isArray(gs) && gs.length ? gs : DEFAULT_GROUP_SLOTS);
     setClosedDays(Array.isArray(cd) ? cd : []);
+    setCareLog(cl && typeof cl === 'object' ? cl : {});
     setReady(true);
   };
 
@@ -14541,6 +15125,10 @@ export default function App() {
           groupSlots={groupSlots}
           toast={toast} onSendSMS={onSendSMS} />
       )}
+      {tab === 'manage' && (
+        <ManageView members={members} sessions={sessions} trials={trials} closedDays={closedDays}
+          careLog={careLog} setCareLog={setCareLog} toast={toast} onSendSMS={onSendSMS} />
+      )}
       {tab === 'classlog' && (
         <ClassLogView classLog={classLog} setClassLog={setClassLog} sessions={sessions} setSessions={setSessions} members={members} groupSlots={groupSlots} toast={toast} />
       )}
@@ -14574,6 +15162,7 @@ export default function App() {
           setMembers={setMembers} setSessions={setSessions} setClassLog={setClassLog} setTrials={setTrials}
           groupSlots={groupSlots} setGroupSlots={setGroupSlots}
           feeRates={feeRates} setFeeRates={setFeeRates}
+          closedDays={closedDays} setClosedDays={setClosedDays}
           toast={toast} />
       )}
       {smsDialog && (
