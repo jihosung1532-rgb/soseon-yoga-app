@@ -749,31 +749,84 @@ function passUnitPrice(pass) {
 //   notice: { on, who: 'all'|'class', banner, popup, headline, msg }
 //   저장된 값이 없으면 기본값: 하루 휴강 = 전체 회원 · 홈 배너로 공지 / 한 수업 폐강 = 공지 안 함
 const NOTICE_DOW = ['일', '월', '화', '수', '목', '금', '토'];
+const NOTICE_CLASS_DOWS = [1, 2, 4]; // 정규 수업 요일 (월·화·목) — 이 요일이 아닌 공휴일은 "쉬어요" 대신 인사만
 function noticeJongseong(word) {
   const ch = (word || '').trim().slice(-1);
   const code = ch ? ch.charCodeAt(0) - 0xAC00 : -1;
   if (code < 0 || code > 11171) return -1;
   return code % 28; // 0 = 받침 없음, 8 = ㄹ받침
 }
+function noticeEmoji(reason) {
+  const r = reason || '';
+  if (/크리스마스|성탄/.test(r)) return '🎄';
+  if (/설|새해|신정|연말/.test(r)) return '🌅';
+  if (/추석|한가위/.test(r)) return '🌕';
+  if (/휴가|여행/.test(r)) return '🏖️';
+  if (/워크숍|연수|교육|세미나/.test(r)) return '📚';
+  if (/아파|병원|건강/.test(r)) return '🩹';
+  return '🌿';
+}
 function defaultClosureNotice(c) {
   const [y, m, d] = String(c.date).split('-').map(Number);
   const dow = NOTICE_DOW[new Date(y, m - 1, d).getDay()];
   const raw = (c.reason || '').trim();
   const r = raw && raw !== '휴무' && raw !== '휴강' ? raw : '';
+  const e = noticeEmoji(r);
   if (!c.time) {
     const j = noticeJongseong(r);
     const ro = j > 0 && j !== 8 ? '으로' : '로';
     return {
       on: true, who: 'all', banner: true, popup: false,
-      headline: `${m}월 휴무 안내 · ${m}/${d} (${dow})`,
-      msg: `안녕하세요, 소선요가예요.\n${m}월 ${d}일(${dow})은 ${r ? r + ro + ' ' : ''}하루 쉬어요. 그날 수업은 없으니 참고해 주세요.\n다음 수업에서 반갑게 만나요.`,
+      headline: `${e} ${m}/${d} (${dow}) ${r ? r + ro + ' ' : ''}하루 쉬어가요`,
+      msg: `안녕하세요, 소선요가예요 🙂\n${m}월 ${d}일(${dow})은 ${r ? r + ro + ' ' : ''}하루 쉬어가요.\n그날은 수업이 없으니 일정에 참고해 주세요 🙏\n푹 쉬고, 더 좋은 에너지로 다음 수업에서 만나요 ✨`,
     };
   }
   return {
     on: false, who: 'class', banner: true, popup: false,
-    headline: `${m}/${d} (${dow}) ${c.time} 수업 쉬어요`,
-    msg: `안녕하세요, 소선요가예요.\n${m}월 ${d}일(${dow}) ${c.time} 수업은 이번 한 번 쉬어요.${r ? ` (${r})` : ''}\n다른 시간으로 옮기고 싶으시면 예약 탭에서 골라 주세요.`,
+    headline: `🕊️ ${m}/${d} (${dow}) ${c.time} 수업은 쉬어가요`,
+    msg: `안녕하세요, 소선요가예요 🙂\n${m}월 ${d}일(${dow}) ${c.time} 수업은 이번 한 번 쉬어가요.${r ? ` (${r})` : ''}\n다른 시간으로 옮기고 싶으시면 예약 탭에서 편하게 골라 주세요 🙏`,
   };
+}
+// 원래 수업이 없는 공휴일 → 휴무 공지 대신 그날 인사 (해당 명절만)
+function holidayGreeting(date, name) {
+  const n = name || '';
+  if (/크리스마스|성탄/.test(n)) return {
+    headline: '🎄 메리 크리스마스!',
+    msg: '안녕하세요, 소선요가예요 🎄\n따뜻하고 포근한 크리스마스 보내세요.\n올 한 해 함께 호흡해 주셔서 정말 고마워요 ✨',
+  };
+  if (/설|신정|새해/.test(n)) return {
+    headline: '🌅 새해 복 많이 받으세요',
+    msg: '안녕하세요, 소선요가예요 🌅\n새해에도 몸과 마음 편안하시길 바라요.\n올해도 매트 위에서 자주 만나요 🙏',
+  };
+  if (/추석|한가위/.test(n)) return {
+    headline: '🌕 풍성한 한가위 보내세요',
+    msg: '안녕하세요, 소선요가예요 🌕\n가족과 함께 따뜻한 명절 보내세요.\n과식한 몸은 다음 수업에서 같이 풀어봐요 😊',
+  };
+  return null;
+}
+// 오전만/오후만 휴강 공지 기본 문구 (강사가 고칠 수 있음)
+function partialClosureDraft(date, part, reason, closedTimes, openTimes) {
+  const [y, m, d] = String(date).split('-').map(Number);
+  const dow = NOTICE_DOW[new Date(y, m - 1, d).getDay()];
+  const r = (reason || '').trim();
+  const j = noticeJongseong(r);
+  const rp = r ? `${r}${j > 0 ? '이라' : '라'} ` : '';
+  const partKo = part === 'pm' ? '오후' : '오전';
+  const e = r ? noticeEmoji(r) : (part === 'pm' ? '🌙' : '🌤️');
+  const ending = /연말|송년|한 해/.test(r) ? '한 해 동안 함께 호흡해 주셔서 고마워요. 따뜻한 연말 보내세요 ✨' : '다음 수업에서 반갑게 만나요 ✨';
+  return {
+    headline: `${e} ${m}/${d} (${dow}) ${rp}${partKo} 수업은 쉬어가요`,
+    msg: `안녕하세요, 소선요가예요 🙂\n${m}월 ${d}일(${dow})은 ${rp}${partKo} 수업${closedTimes.length ? `(${closedTimes.join(' · ')})` : ''}만 쉬어가요.`
+      + (openTimes.length ? `\n${openTimes.join(' · ')} 수업은 그대로 진행해요 🙏` : '')
+      + `\n${ending}`,
+  };
+}
+function defaultPostFrom(date) {
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const [y, m, d] = String(date).split('-').map(Number);
+  const t = new Date(y, m - 1, d); t.setDate(t.getDate() - 7);
+  const pick = t > today ? t : today;
+  return `${pick.getFullYear()}-${String(pick.getMonth() + 1).padStart(2, '0')}-${String(pick.getDate()).padStart(2, '0')}`;
 }
 function resolveClosureNotice(c) {
   const base = defaultClosureNotice(c);
@@ -2458,7 +2511,7 @@ function Header({ tab, setTab, onOpenSettings, onRefresh, refreshing }) {
             cursor: 'pointer',
           }}>
             소선요가
-            <span style={{ fontFamily: 'system-ui, sans-serif', fontSize: 10, fontWeight: 500, color: '#9A9A8E', marginLeft: 6, letterSpacing: 0 }}>v152</span>
+            <span style={{ fontFamily: 'system-ui, sans-serif', fontSize: 10, fontWeight: 500, color: '#9A9A8E', marginLeft: 6, letterSpacing: 0 }}>v154</span>
           </div>
         </div>
         <div className="flex items-center gap-1">
@@ -4002,19 +4055,21 @@ function ScheduleView({ members, setMembers, sessions, setSessions, classLog = {
 
   // 휴강일 토글
   const toggleClosedDay = async (ymd) => {
-    const exists = closedDays.some(c => c.date === ymd);
+    // 하루 휴강만 확인 (같은 날 한 수업 폐강 기록이 있어도 하루 휴강은 따로 등록·해제)
+    const exists = closedDays.some(c => c.date === ymd && !c.time);
     let next;
     if (exists) {
-      next = closedDays.filter(c => c.date !== ymd);
+      next = closedDays.filter(c => !(c.date === ymd && !c.time));
       toast('휴강 표시를 해제했어요');
     } else {
-      const reason = prompt('휴강 사유 (선택)', '') || '';
-      next = [...closedDays, { date: ymd, reason }].sort((a, b) => a.date.localeCompare(b.date));
-      toast('이날 휴강으로 표시했어요');
+      // 휴강 등록 창 열기 (하루 전체 / 오전만 / 오후만 · 사유 · 게시 시작일 · 공지 문구)
+      setCloseDlg({ ymd, part: 'all', reason: '', notify: true, postFrom: defaultPostFrom(ymd), edited: false, headline: '', msg: '' });
+      return;
     }
     setClosedDays(next);
     await saveKey(K.closedDays, next);
   };
+  const [closeDlg, setCloseDlg] = useState(null);
   const isClosedDay = (ymd) => closedDays.some(c => c.date === ymd && !c.time);
   
   // ⭐ 슬롯 하나(날짜+시간)만 이번주만 임시 폐강 처리 — 인원 부족 등으로 이번만 안 여는 것, 반복 자체는 안 건드림
@@ -5139,6 +5194,97 @@ function ScheduleView({ members, setMembers, sessions, setSessions, classLog = {
           }}
         />
       )}
+
+      {closeDlg && (() => {
+        const ymd = closeDlg.ymd;
+        const info = getDayClasses(fromYMD(ymd));
+        const times = [...new Set((info.items || []).map(it => it.time).filter(Boolean))].sort();
+        const pmTimes = times.filter(t => t >= '12:00');
+        const amTimes = times.filter(t => t < '12:00');
+        const closedT = closeDlg.part === 'pm' ? pmTimes : closeDlg.part === 'am' ? amTimes : times;
+        const openT = closeDlg.part === 'pm' ? amTimes : closeDlg.part === 'am' ? pmTimes : [];
+        const draft = closeDlg.part === 'all'
+          ? defaultClosureNotice({ date: ymd, reason: closeDlg.reason })
+          : partialClosureDraft(ymd, closeDlg.part, closeDlg.reason, closedT, openT);
+        const headline = closeDlg.edited ? closeDlg.headline : draft.headline;
+        const msg = closeDlg.edited ? closeDlg.msg : draft.msg;
+        const set = (x) => setCloseDlg({ ...closeDlg, ...x });
+        const pick = (on) => ({ backgroundColor: on ? theme.accent : theme.card, color: on ? '#FFF' : theme.ink, border: `1px solid ${on ? theme.accent : theme.line}` });
+        const save = async () => {
+          if (closeDlg.part !== 'all' && closedT.length === 0) { toast(`${closeDlg.part === 'pm' ? '오후' : '오전'}에 잡힌 수업이 없어요`); return; }
+          const notice = { on: closeDlg.notify, who: 'all', banner: true, popup: false, headline, msg, postFrom: closeDlg.postFrom };
+          let add;
+          if (closeDlg.part === 'all') {
+            add = [{ date: ymd, reason: closeDlg.reason, notice }];
+          } else {
+            add = closedT.map((t, i) => ({
+              date: ymd, time: t, reason: closeDlg.reason,
+              notice: i === 0 ? { ...notice, group: closeDlg.part } : { on: false },
+            }));
+          }
+          const rest = closedDays.filter(c => !(c.date === ymd && (closeDlg.part === 'all' ? !c.time : closedT.includes(c.time))));
+          const next = [...rest, ...add].sort((a, b) => (a.date + (a.time || '')).localeCompare(b.date + (b.time || '')));
+          setClosedDays(next);
+          await saveKey(K.closedDays, next);
+          setCloseDlg(null);
+          toast(closeDlg.part === 'all' ? '휴강으로 표시했어요' : `${closeDlg.part === 'pm' ? '오후' : '오전'} 수업 ${closedT.length}개를 휴강했어요`);
+        };
+        const dow = WEEK_KR[fromYMD(ymd).getDay()];
+        return (
+          <Modal open={true} onClose={() => setCloseDlg(null)} title={`${ymd.slice(5).replace('-', '/')} (${dow}) 휴강 등록`} maxWidth="max-w-sm">
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <div className="text-[12px] font-bold" style={{ color: theme.ink }}>어떤 수업을 쉬나요?</div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {[['all', '하루 전체'], ['am', '오전만'], ['pm', '오후만']].map(([k, l]) => (
+                    <button key={k} onClick={() => set({ part: k })} className="h-10 rounded-lg text-[12px] font-semibold" style={pick(closeDlg.part === k)}>{l}</button>
+                  ))}
+                </div>
+                <div className="text-[11px]" style={{ color: theme.inkSoft }}>
+                  쉬는 수업: {closedT.length ? closedT.join(' · ') : '없음'}{openT.length ? `  ·  진행: ${openT.join(' · ')}` : ''}
+                </div>
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="close-reason" className="text-[12px] font-bold" style={{ color: theme.ink }}>사유 (선택)</label>
+                <input id="close-reason" value={closeDlg.reason} placeholder="예: 연말, 휴가, 워크숍" onChange={e => set({ reason: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg text-[13px]" style={{ border: `1px solid ${theme.line}`, backgroundColor: theme.card }} />
+              </div>
+              <div className="space-y-1.5">
+                <div className="text-[12px] font-bold" style={{ color: theme.ink }}>회원앱에 공지할까요?</div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button onClick={() => set({ notify: true })} className="h-10 rounded-lg text-[12px] font-semibold" style={pick(closeDlg.notify)}>공지해요</button>
+                  <button onClick={() => set({ notify: false })} className="h-10 rounded-lg text-[12px] font-semibold" style={pick(!closeDlg.notify)}>공지 안 해요</button>
+                </div>
+              </div>
+              {closeDlg.notify && (
+                <>
+                  <div className="space-y-1">
+                    <label htmlFor="close-post" className="text-[12px] font-bold" style={{ color: theme.ink }}>게시 시작일</label>
+                    <input id="close-post" type="date" value={closeDlg.postFrom} max={ymd} onChange={e => set({ postFrom: e.target.value })}
+                      className="w-full px-3 py-2 rounded-lg text-[13px]" style={{ border: `1px solid ${theme.line}`, backgroundColor: theme.card }} />
+                    <div className="text-[10.5px]" style={{ color: theme.inkSoft }}>이날부터 휴강일까지 회원앱 홈에 떠요</div>
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex items-baseline justify-between">
+                      <label htmlFor="close-headline" className="text-[12px] font-bold" style={{ color: theme.ink }}>배너 제목</label>
+                      {closeDlg.edited && <button onClick={() => set({ edited: false })} className="text-[11px] underline" style={{ color: theme.accent }}>처음 문구로 되돌리기</button>}
+                    </div>
+                    <input id="close-headline" value={headline} onChange={e => set({ edited: true, headline: e.target.value, msg })}
+                      className="w-full px-3 py-2 rounded-lg text-[13px]" style={{ border: `1px solid ${theme.line}`, backgroundColor: theme.card }} />
+                    <label htmlFor="close-msg" className="block text-[12px] font-bold pt-1" style={{ color: theme.ink }}>안내 문구</label>
+                    <textarea id="close-msg" value={msg} rows={5} onChange={e => set({ edited: true, msg: e.target.value, headline })}
+                      className="w-full px-3 py-2 rounded-lg text-[13px] leading-relaxed" style={{ border: `1px solid ${theme.line}`, backgroundColor: theme.card, resize: 'none' }} />
+                  </div>
+                </>
+              )}
+              <div className="flex justify-end gap-2 pt-1">
+                <Button variant="ghost" onClick={() => setCloseDlg(null)}>취소</Button>
+                <Button icon={Check} onClick={save}>휴강 등록</Button>
+              </div>
+            </div>
+          </Modal>
+        );
+      })()}
 
       {slotsManagerOpen && (
         <Modal open={true} onClose={() => setSlotsManagerOpen(false)} title="소그룹 시간 관리" maxWidth="max-w-sm">
@@ -13747,7 +13893,8 @@ function SettingsModal({ open, onClose, members, sessions, classLog, trials, set
             const n = resolveClosureNotice(c);
             if (!n.on) return '공지 안 함';
             const ways = [n.banner ? '홈 배너' : '', n.popup ? '알림창' : ''].filter(Boolean).join(' + ') || '방식 미선택';
-            return `공지 중 · ${n.who === 'all' ? '전체 회원' : (c.time ? `${c.time} 수업 회원` : '그날 수업 회원')} · ${ways}`;
+            const post = n.postFrom ? ` · ${Number(n.postFrom.slice(5, 7))}/${Number(n.postFrom.slice(8, 10))}부터 게시` : '';
+            return `공지 중 · ${n.who === 'all' ? '전체 회원' : (c.time ? `${c.time} 수업 회원` : '그날 수업 회원')} · ${ways}${post}`;
           };
 
           // ── 공지 편집 화면 ──
@@ -13803,6 +13950,12 @@ function SettingsModal({ open, onClose, members, sessions, classLog, trials, set
                       <label htmlFor="notice-msg" className="block text-[12px] font-bold pt-1" style={{ color: theme.ink }}>안내 문구</label>
                       <textarea id="notice-msg" value={d.msg} onChange={e => set({ msg: e.target.value })} rows={5}
                         className="w-full px-3 py-2 rounded-lg text-[13px] leading-relaxed" style={{ border: `1px solid ${theme.line}`, backgroundColor: theme.card, resize: 'none' }} />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor="notice-post" className="text-[12px] font-bold" style={{ color: theme.ink }}>게시 시작일</label>
+                      <input id="notice-post" type="date" value={d.postFrom || defaultPostFrom(c.date)} max={c.date} onChange={e => set({ postFrom: e.target.value })}
+                        className="w-full px-3 py-2 rounded-lg text-[13px]" style={{ border: `1px solid ${theme.line}`, backgroundColor: theme.card }} />
+                      <div className="text-[10.5px]" style={{ color: theme.inkSoft }}>이날부터 휴강일까지 회원앱 홈에 떠요</div>
                     </div>
                     <div className="space-y-1">
                       <div className="text-[11px]" style={{ color: theme.inkSoft }}>회원앱 미리보기</div>
